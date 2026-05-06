@@ -1,0 +1,31 @@
+run:
+  timeout: 5m
+  tests: false
+
+linters-settings:
+  govet:
+    enable-all: true
+    disable:
+      - fieldalignment
+  gocyclo:
+    min-complexity: 15
+  goconst:
+    min-len: 3
+    min-occurrences: 3
+
+linters:
+  disable-all: true
+  enable:
+    - gofmt
+    - govet
+    - errcheck
+    - staticcheck
+    - ineffassign
+    - typecheck
+    - gosimple
+    - unused
+    - unconvert
+    - goconst
+    - gocyclo
+    - gosec
+    - misspell
