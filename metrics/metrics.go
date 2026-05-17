@@ -1,5 +1,5 @@
 // Package metrics provides lightweight in-process observability counters
-// exposed as JSON at /metrics — no heavy Prometheus dependency required.
+// exposed as JSON at /metrics.
 package metrics
 
 import (
@@ -9,21 +9,22 @@ import (
 	"time"
 )
 
-// Counters tracks key application metrics atomically.
+// Counters tracks key application metrics atomically (zero-allocation, lock-free).
 type Counters struct {
 	startTime time.Time
 
-	USSDRequests    atomic.Int64
-	USSDErrors      atomic.Int64
-	BalanceChecks   atomic.Int64
-	WalletsCreated  atomic.Int64
-	TransfersSent   atomic.Int64
-	TransfersFailed atomic.Int64
-	SMSSent         atomic.Int64
+	USSDRequests     atomic.Int64
+	USSDErrors       atomic.Int64
+	BalanceChecks    atomic.Int64
+	WalletsCreated   atomic.Int64
+	TransfersSent    atomic.Int64
+	TransfersFailed  atomic.Int64
+	SMSSent          atomic.Int64
 	IncomingPayments atomic.Int64
+	RateLimited      atomic.Int64
 }
 
-// Global singleton.
+// M is the global metrics singleton.
 var M = &Counters{startTime: time.Now()}
 
 // Handler returns an http.HandlerFunc that serves a JSON metrics snapshot.
@@ -39,8 +40,9 @@ func Handler() http.HandlerFunc {
 			"transfers_failed":  M.TransfersFailed.Load(),
 			"sms_sent":          M.SMSSent.Load(),
 			"incoming_payments": M.IncomingPayments.Load(),
+			"rate_limited":      M.RateLimited.Load(),
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(snapshot)
+		_ = json.NewEncoder(w).Encode(snapshot)
 	}
 }

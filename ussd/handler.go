@@ -18,17 +18,21 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"stellarussd/crypto"
 	"stellarussd/metrics"
+	"stellarussd/middleware"
 	"stellarussd/session"
 	"stellarussd/stellar"
 	"stellarussd/store"
 )
 
-// encryptionPassphrase is derived from an env-injected secret in main.
-// Exported so main.go can set it once at startup.
+// EncryptionKey is the AES-256 key derived from ENCRYPTION_SECRET at startup.
 var EncryptionKey []byte
+
+// requestTimeout is the maximum time a USSD handler may spend on a single request.
+const requestTimeout = 12 * time.Second
 
 // Handler processes USSD requests from Africa's Talking / Arkesel.
 type Handler struct {
@@ -57,9 +61,16 @@ func (h *Handler) HandleUSSD(w http.ResponseWriter, r *http.Request) {
 	phoneNumber := r.FormValue("phoneNumber")
 	text := r.FormValue("text")
 
-	slog.Debug("[ussd] Request", "session", sessionID, "phone", phoneNumber, "text", text)
+	reqID := middleware.GetRequestID(r.Context())
+	slog.Debug("[ussd] request",
+		"session", sessionID,
+		"phone", phoneNumber,
+		"text", text,
+		"request_id", reqID,
+	)
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+	defer cancel()
 
 	parts := []string{}
 	if text != "" {
@@ -67,8 +78,12 @@ func (h *Handler) HandleUSSD(w http.ResponseWriter, r *http.Request) {
 	}
 
 	response := h.route(ctx, sessionID, phoneNumber, parts)
-	
-	if strings.HasPrefix(response, "END ") && strings.Contains(response, "error") || strings.Contains(response, "failed") {
+
+	// Count errors: response is END and contains error keywords
+	if strings.HasPrefix(response, "END ") &&
+		(strings.Contains(strings.ToLower(response), "error") ||
+			strings.Contains(strings.ToLower(response), "failed") ||
+			strings.Contains(strings.ToLower(response), "unavailable")) {
 		metrics.M.USSDErrors.Add(1)
 	}
 
@@ -110,18 +125,21 @@ func (h *Handler) route(ctx context.Context, sessionID, phone string, parts []st
 			return "CON Enter destination\nStellar address (G...):"
 		case 3:
 			dest := strings.TrimSpace(parts[2])
-			if len(dest) != 56 || dest[0] != 'G' {
-				return "END Invalid address.\nMust be 56 chars starting with G."
+			if !stellar.ValidateAddress(dest) {
+				return "END Invalid Stellar address.\nMust be a valid 56-char G... key."
 			}
-			return fmt.Sprintf("CON Sending to:\n%s...\n\nEnter amount (XLM):", dest[:16])
+			return fmt.Sprintf("CON Sending to:\n%s...\n\nEnter amount (XLM):", safePrefix(dest, 16))
 		case 4:
 			amount, err := strconv.ParseFloat(strings.TrimSpace(parts[3]), 64)
 			if err != nil || amount <= 0 {
-				return "END Invalid amount."
+				return "END Invalid amount. Must be a positive number."
+			}
+			if amount > stellar.MaxTransferXLM {
+				return fmt.Sprintf("END Amount exceeds limit of %.0f XLM per transfer.", stellar.MaxTransferXLM)
 			}
 			dest := strings.TrimSpace(parts[2])
-			return fmt.Sprintf("CON Confirm:\nTo: %s...\nAmt: %.4f XLM\n\n1. Confirm\n2. Cancel",
-				dest[:16], amount)
+			return fmt.Sprintf("CON Confirm transfer:\nTo: %s...\nAmt: %.4f XLM\n\n1. Confirm\n2. Cancel",
+				safePrefix(dest, 16), amount)
 		case 5:
 			switch parts[4] {
 			case "1":
@@ -152,7 +170,7 @@ func (h *Handler) route(ctx context.Context, sessionID, phone string, parts []st
 		case 2:
 			pin := strings.TrimSpace(parts[1])
 			if len(pin) != 4 || !isDigits(pin) {
-				return "END PIN must be 4 digits."
+				return "END PIN must be exactly 4 digits."
 			}
 			return "CON Confirm your PIN:"
 		case 3:
@@ -177,7 +195,7 @@ func (h *Handler) route(ctx context.Context, sessionID, phone string, parts []st
 		case 3:
 			newPIN := strings.TrimSpace(parts[2])
 			if len(newPIN) != 4 || !isDigits(newPIN) {
-				return "END PIN must be 4 digits."
+				return "END PIN must be exactly 4 digits."
 			}
 			return "CON Confirm NEW PIN:"
 		case 4:
@@ -191,7 +209,7 @@ func (h *Handler) route(ctx context.Context, sessionID, phone string, parts []st
 
 	// ── 0. Exit ───────────────────────────────────────────────────────────
 	case "0":
-		return "END Thank you for using StellarUSSD.\nGoodbye! 🌍"
+		return "END Thank you for using StellarUSSD.\nGoodbye!"
 	}
 
 	return "END Invalid option. Please try again."
@@ -202,7 +220,7 @@ func (h *Handler) route(ctx context.Context, sessionID, phone string, parts []st
 // ─────────────────────────────────────────────────────────────────────────────
 
 func rootMenu() string {
-	return "CON Welcome to StellarUSSD 🌟\n" +
+	return "CON Welcome to StellarUSSD\n" +
 		"1. Check Balance\n" +
 		"2. Send XLM\n" +
 		"3. Transaction History\n" +
@@ -212,6 +230,9 @@ func rootMenu() string {
 }
 
 func (h *Handler) validatePIN(ctx context.Context, phone, pin string) bool {
+	if h.walletStore == nil {
+		return false
+	}
 	wallet, err := h.walletStore.GetByPhone(ctx, phone)
 	if err != nil || wallet == nil {
 		return false
@@ -219,17 +240,16 @@ func (h *Handler) validatePIN(ctx context.Context, phone, pin string) bool {
 	return crypto.VerifyPIN(pin, wallet.PINHash)
 }
 
-// checkBalance verifies PIN and returns the account balance.
 func (h *Handler) checkBalance(ctx context.Context, phone, pin string) string {
 	metrics.M.BalanceChecks.Add(1)
 
 	wallet, err := h.walletStore.GetByPhone(ctx, phone)
 	if err != nil {
-		slog.Error("[ussd] Balance DB error", "phone", phone, "err", err)
-		return "END Service unavailable. Try later."
+		slog.Error("[ussd] balance DB error", "phone", phone, "err", err)
+		return "END Service unavailable. Please try later."
 	}
 	if wallet == nil {
-		return "END No wallet found.\nDial again → option 4 to create one."
+		return "END No wallet found.\nDial again and choose option 4 to create one."
 	}
 	if !crypto.VerifyPIN(pin, wallet.PINHash) {
 		return "END Incorrect PIN. Access denied."
@@ -238,62 +258,64 @@ func (h *Handler) checkBalance(ctx context.Context, phone, pin string) string {
 	balance, err := h.stellarClient.GetBalance(ctx, wallet.PublicKey)
 	if err != nil {
 		slog.Error("[ussd] Horizon balance error", "phone", phone, "err", err)
-		return "END Error fetching balance. Try again later."
+		return "END Error fetching balance. Please try again later."
 	}
 
-	return fmt.Sprintf("END 💰 Balance:\n%s\nAddr: %s...", balance, wallet.PublicKey[:16])
+	return fmt.Sprintf("END Balance:\n%s\nAddr: %s...", balance, safePrefix(wallet.PublicKey, 16))
 }
 
-// createWallet generates a keypair, encrypts the seed, and persists the wallet.
 func (h *Handler) createWallet(ctx context.Context, phone, pin string) string {
 	existing, err := h.walletStore.GetByPhone(ctx, phone)
 	if err != nil {
-		slog.Error("[ussd] CreateWallet DB error", "phone", phone, "err", err)
-		return "END Service unavailable. Try later."
+		slog.Error("[ussd] createWallet DB error", "phone", phone, "err", err)
+		return "END Service unavailable. Please try later."
 	}
 	if existing != nil {
-		return fmt.Sprintf("END Wallet already exists.\nAddr: %s...", existing.PublicKey[:16])
+		return fmt.Sprintf("END Wallet already exists.\nAddr: %s...", safePrefix(existing.PublicKey, 16))
 	}
 
 	pubKey, seed, err := stellar.CreateAccount()
 	if err != nil {
-		slog.Error("[ussd] CreateWallet keypair error", "err", err)
-		return "END Error creating wallet. Try again."
+		slog.Error("[ussd] createWallet keypair error", "err", err)
+		return "END Error creating wallet. Please try again."
 	}
 
 	encryptedSeed, err := crypto.Encrypt(EncryptionKey, seed)
 	if err != nil {
-		slog.Error("[ussd] CreateWallet encryption error", "err", err)
-		return "END Encryption error. Try again."
+		slog.Error("[ussd] createWallet encryption error", "err", err)
+		return "END Encryption error. Please try again."
 	}
 
-	pinHash := crypto.HashPIN(pin)
+	pinHash, err := crypto.HashPIN(pin)
+	if err != nil {
+		slog.Error("[ussd] createWallet HashPIN error", "err", err)
+		return "END Error securing wallet. Please try again."
+	}
 
 	if err := h.walletStore.Create(ctx, phone, pubKey, encryptedSeed, pinHash); err != nil {
-		slog.Error("[ussd] CreateWallet DB write error", "phone", phone, "err", err)
-		return "END Error saving wallet. Try again."
+		slog.Error("[ussd] createWallet DB write error", "phone", phone, "err", err)
+		return "END Error saving wallet. Please try again."
 	}
 
 	metrics.M.WalletsCreated.Add(1)
-	slog.Info("[ussd] ✅ Wallet created", "phone", phone, "pubKey", pubKey)
+	slog.Info("[ussd] wallet created", "phone", phone, "pubKey", pubKey)
 
 	if h.watcher != nil {
 		h.watcher.WatchAccount(pubKey)
 	}
 
 	return fmt.Sprintf(
-		"END ✅ Wallet Created!\nAddr: %s...\n\n⚠ Fund on Testnet:\nfriendbot.stellar.org\n\nYour PIN secures it.",
-		pubKey[:16],
+		"END Wallet Created!\nAddr: %s...\n\nFund on Testnet:\nfriendbot.stellar.org\n\nYour PIN secures your wallet.",
+		safePrefix(pubKey, 16),
 	)
 }
 
-// executeSend decrypts the sender's seed, signs, and broadcasts the transaction.
 func (h *Handler) executeSend(ctx context.Context, phone, pin, destination string, amount float64) string {
 	wallet, err := h.walletStore.GetByPhone(ctx, phone)
 	if err != nil {
-		slog.Error("[ussd] Send DB error", "phone", phone, "err", err)
+		slog.Error("[ussd] send DB error", "phone", phone, "err", err)
 		metrics.M.TransfersFailed.Add(1)
-		return "END Service unavailable. Try later."
+		return "END Service unavailable. Please try later."
 	}
 	if wallet == nil {
 		metrics.M.TransfersFailed.Add(1)
@@ -306,16 +328,16 @@ func (h *Handler) executeSend(ctx context.Context, phone, pin, destination strin
 
 	seed, err := crypto.Decrypt(EncryptionKey, wallet.EncryptedSeed)
 	if err != nil {
-		slog.Error("[ussd] Send decryption error", "phone", phone, "err", err)
+		slog.Error("[ussd] send decryption error", "phone", phone, "err", err)
 		metrics.M.TransfersFailed.Add(1)
 		return "END Key error. Contact support."
 	}
 
 	hash, err := h.stellarClient.SendXLM(ctx, seed, destination, amount)
 	if err != nil {
-		slog.Error("[ussd] Send Horizon error", "phone", phone, "err", err)
+		slog.Error("[ussd] send Horizon error", "phone", phone, "amount", amount, "err", err)
 		metrics.M.TransfersFailed.Add(1)
-		return fmt.Sprintf("END Transfer failed:\n%v", err)
+		return "END Transfer failed. Please try again."
 	}
 
 	_ = h.walletStore.RecordTransaction(ctx, &store.Transaction{
@@ -327,18 +349,23 @@ func (h *Handler) executeSend(ctx context.Context, phone, pin, destination strin
 	})
 
 	metrics.M.TransfersSent.Add(1)
-	slog.Info("[ussd] ✅ Transfer Sent", "phone", phone, "amount", amount, "destination", destination, "tx", hash)
+	slog.Info("[ussd] transfer sent",
+		"phone", phone,
+		"amount", amount,
+		"destination", destination,
+		"tx", hash,
+	)
 	return fmt.Sprintf(
-		"END ✅ Transfer Sent!\n%.4f XLM → %s...\nTx: %s...",
-		amount, destination[:16], hash[:16],
+		"END Transfer Sent!\n%.4f XLM to %s...\nTx: %s...",
+		amount, safePrefix(destination, 16), safePrefix(hash, 16),
 	)
 }
 
-// showHistory returns the last 3 transactions for the user.
 func (h *Handler) showHistory(ctx context.Context, phone, pin string) string {
 	wallet, err := h.walletStore.GetByPhone(ctx, phone)
 	if err != nil {
-		return "END Service unavailable. Try later."
+		slog.Error("[ussd] showHistory DB error", "phone", phone, "err", err)
+		return "END Service unavailable. Please try later."
 	}
 	if wallet == nil {
 		return "END No wallet found."
@@ -347,10 +374,10 @@ func (h *Handler) showHistory(ctx context.Context, phone, pin string) string {
 		return "END Incorrect PIN. Access denied."
 	}
 
-	txns, err := h.walletStore.GetRecentTransactions(ctx, phone, 3)
+	txns, err := h.walletStore.GetRecentTransactions(ctx, phone, 5)
 	if err != nil {
-		slog.Error("[ussd] History DB error", "phone", phone, "err", err)
-		return "END Error loading history."
+		slog.Error("[ussd] showHistory DB error", "phone", phone, "err", err)
+		return "END Error loading history. Please try later."
 	}
 	if len(txns) == 0 {
 		return "END No transactions yet."
@@ -359,37 +386,42 @@ func (h *Handler) showHistory(ctx context.Context, phone, pin string) string {
 	var sb strings.Builder
 	sb.WriteString("END Recent Transactions:\n")
 	for _, t := range txns {
-		arrow := "↑"
+		arrow := "Sent"
 		if t.Direction == "received" {
-			arrow = "↓"
+			arrow = "Recv"
 		}
-		sb.WriteString(fmt.Sprintf("%s %.4f XLM → %s...\n", arrow, t.Amount, t.Destination[:12]))
+		sb.WriteString(fmt.Sprintf("%s %.4f XLM %s...\n",
+			arrow, t.Amount, safePrefix(t.Destination, 10)))
 	}
 	return strings.TrimRight(sb.String(), "\n")
 }
 
-// changePIN changes the user's PIN if the old PIN is correct.
 func (h *Handler) changePIN(ctx context.Context, phone, oldPIN, newPIN string) string {
 	wallet, err := h.walletStore.GetByPhone(ctx, phone)
 	if err != nil {
-		slog.Error("[ussd] ChangePIN DB error", "phone", phone, "err", err)
-		return "END Service unavailable. Try later."
+		slog.Error("[ussd] changePIN DB error", "phone", phone, "err", err)
+		return "END Service unavailable. Please try later."
 	}
 	if wallet == nil {
 		return "END No wallet found."
 	}
 	if !crypto.VerifyPIN(oldPIN, wallet.PINHash) {
-		return "END Incorrect old PIN. Access denied."
+		return "END Incorrect PIN. Access denied."
 	}
 
-	pinHash := crypto.HashPIN(newPIN)
+	pinHash, err := crypto.HashPIN(newPIN)
+	if err != nil {
+		slog.Error("[ussd] changePIN hash error", "phone", phone, "err", err)
+		return "END Error updating PIN. Please try again."
+	}
+
 	if err := h.walletStore.UpdatePIN(ctx, phone, pinHash); err != nil {
-		slog.Error("[ussd] UpdatePIN DB error", "phone", phone, "err", err)
-		return "END Error updating PIN. Try again."
+		slog.Error("[ussd] changePIN DB update error", "phone", phone, "err", err)
+		return "END Error updating PIN. Please try again."
 	}
 
-	slog.Info("[ussd] PIN Changed", "phone", phone)
-	return "END ✅ PIN successfully changed."
+	slog.Info("[ussd] PIN changed", "phone", phone)
+	return "END PIN successfully changed."
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -403,4 +435,12 @@ func isDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// safePrefix returns s[:n] or s if s is shorter than n, preventing slice panics.
+func safePrefix(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
 }

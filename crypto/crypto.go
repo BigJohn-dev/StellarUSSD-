@@ -1,4 +1,4 @@
-// Package crypto provides AES-256-GCM encryption for sensitive data at rest.
+// Package crypto provides AES-256-GCM encryption and bcrypt-based PIN security.
 // All Stellar secret seeds are encrypted before being written to the database.
 package crypto
 
@@ -11,13 +11,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/crypto/pbkdf2"
 )
 
-// DeriveKey derives a 32-byte AES key from a passphrase using SHA-256.
-// In production, replace this with Argon2id or PBKDF2.
+// appSalt is a fixed application-level salt for PBKDF2 key derivation.
+// Changing this invalidates all stored encrypted seeds — treat as immutable in production.
+const appSalt = "stellarussd-v1-encryption-salt"
+
+// pinBcryptCost is the bcrypt work factor. OWASP minimum for 2024 is 10; we use 12.
+const pinBcryptCost = 12
+
+// DeriveKey derives a 32-byte AES key from a passphrase using PBKDF2-SHA256
+// with 100,000 iterations. Uses a fixed application salt for determinism.
+// IMPORTANT: ENCRYPTION_SECRET must be a strong random secret (≥32 bytes recommended).
 func DeriveKey(passphrase string) []byte {
-	h := sha256.Sum256([]byte(passphrase))
-	return h[:]
+	return pbkdf2.Key([]byte(passphrase), []byte(appSalt), 100_000, 32, sha256.New)
 }
 
 // Encrypt encrypts plaintext using AES-256-GCM with a random nonce.
@@ -66,20 +76,24 @@ func Decrypt(key []byte, encoded string) (string, error) {
 	nonce, ciphertext := data[:gcm.NonceSize()], data[gcm.NonceSize():]
 	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
 	if err != nil {
-		return "", fmt.Errorf("decryption failed (bad key or tampered data): %w", err)
+		return "", errors.New("decryption failed: bad key or tampered data")
 	}
 
 	return string(plaintext), nil
 }
 
-// HashPIN returns a hex-encoded SHA-256 hash of the PIN.
-// A real system would use bcrypt — kept lightweight for USSD constraints.
-func HashPIN(pin string) string {
-	h := sha256.Sum256([]byte(pin))
-	return hex.EncodeToString(h[:])
+// HashPIN returns a bcrypt hash of the PIN using cost 12.
+// bcrypt is adaptive, memory-hard, and immune to timing attacks via CompareHashAndPassword.
+func HashPIN(pin string) (string, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(pin), pinBcryptCost)
+	if err != nil {
+		return "", fmt.Errorf("hash pin: %w", err)
+	}
+	return string(hash), nil
 }
 
-// VerifyPIN checks a raw PIN against its stored hash.
+// VerifyPIN checks a raw PIN against its stored bcrypt hash.
+// Uses bcrypt.CompareHashAndPassword which is constant-time safe.
 func VerifyPIN(pin, storedHash string) bool {
-	return HashPIN(pin) == storedHash
+	return bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(pin)) == nil
 }

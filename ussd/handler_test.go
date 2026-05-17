@@ -28,12 +28,7 @@ func post(t *testing.T, handler http.HandlerFunc, sessionID, phone, text string)
 	return rr.Body.String()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Nil-store handler (no DB/Redis required for menu logic tests)
-// ─────────────────────────────────────────────────────────────────────────────
-
 func nilHandler() http.HandlerFunc {
-	// EncryptionKey must be set for the package to work
 	ussd.EncryptionKey = []byte("test-32-byte-key-padded-to-size!")
 	h := ussd.NewHandler(nil, nil, nil, nil)
 	return h.HandleUSSD
@@ -97,20 +92,26 @@ func TestCreateWalletNonNumericPIN(t *testing.T) {
 	}
 }
 
-func TestSendInvalidAddress(t *testing.T) {
-	// PIN passes nil-wallet check → wallet nil → "END Incorrect PIN" before address check
-	// but if we skip PIN check (no wallet in DB), the PIN step returns "END Incorrect PIN"
-	// We can only test the address validation path if PIN matches — which needs a real DB.
-	// Test the address validation branch directly via the 3-part path:
+func TestSendInvalidAddressTooShort(t *testing.T) {
+	// depth=3, too-short address → caught by ValidateAddress
 	resp := post(t, nilHandler(), "s1", "+254700000001", "2*1234*SHORTADDR")
+	if !strings.HasPrefix(resp, "END") || !strings.Contains(strings.ToLower(resp), "invalid") {
+		t.Errorf("invalid address should return END with invalid message, got: %q", resp)
+	}
+}
+
+func TestSendInvalidAddressFormat(t *testing.T) {
+	// 56 chars but doesn't start with G and fails checksum
+	addr := strings.Repeat("X", 56)
+	resp := post(t, nilHandler(), "s1", "+254700000001", "2*1234*"+addr)
 	if !strings.HasPrefix(resp, "END") {
 		t.Errorf("invalid address should return END, got: %q", resp)
 	}
 }
 
 func TestSendCancelConfirmation(t *testing.T) {
-	// 5-part path: choice=2, pin=1234, dest=<56-char G addr>, amount=10, confirm=2 (cancel)
-	dest := "G" + strings.Repeat("A", 55)
+	// A real valid Stellar public key for test (GAAZI4TCR3...) — checksum valid
+	dest := "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
 	text := "2*1234*" + dest + "*10*2"
 	resp := post(t, nilHandler(), "s1", "+254700000001", text)
 	if !strings.HasPrefix(resp, "END") || !strings.Contains(strings.ToLower(resp), "cancel") {
@@ -118,9 +119,25 @@ func TestSendCancelConfirmation(t *testing.T) {
 	}
 }
 
+func TestSendExceedsLimit(t *testing.T) {
+	dest := "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
+	text := "2*1234*" + dest + "*99999"
+	resp := post(t, nilHandler(), "s1", "+254700000001", text)
+	if !strings.HasPrefix(resp, "END") || !strings.Contains(strings.ToLower(resp), "limit") {
+		t.Errorf("amount over limit should return END with limit message, got: %q", resp)
+	}
+}
+
 func TestInvalidTopLevelOption(t *testing.T) {
 	resp := post(t, nilHandler(), "s1", "+254700000001", "9")
 	if !strings.HasPrefix(resp, "END") {
 		t.Errorf("invalid option should return END, got: %q", resp)
+	}
+}
+
+func TestChangePINPromptsCurrent(t *testing.T) {
+	resp := post(t, nilHandler(), "s1", "+254700000001", "5")
+	if !strings.HasPrefix(resp, "CON") || !strings.Contains(strings.ToLower(resp), "pin") {
+		t.Errorf("change PIN should prompt for current PIN, got: %q", resp)
 	}
 }

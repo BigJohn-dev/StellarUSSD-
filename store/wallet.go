@@ -12,11 +12,11 @@ import (
 
 // Wallet represents a user's stored wallet record.
 type Wallet struct {
-	PhoneNumber     string
-	PublicKey       string
-	EncryptedSeed   string // AES-256-GCM encrypted, hex-encoded
-	PINHash         string // SHA-256 hash of user's 4-digit PIN
-	CreatedAt       time.Time
+	PhoneNumber   string
+	PublicKey     string
+	EncryptedSeed string // AES-256-GCM encrypted, hex-encoded
+	PINHash       string // bcrypt hash of user's 4-digit PIN
+	CreatedAt     time.Time
 }
 
 // Transaction records a single on-chain payment event.
@@ -30,12 +30,12 @@ type Transaction struct {
 	CreatedAt   time.Time
 }
 
-// WalletStore handles all wallet + transaction persistence.
+// WalletStore handles all wallet and transaction persistence.
 type WalletStore struct {
 	db *sql.DB
 }
 
-// NewWalletStore opens a connection and runs auto-migrations.
+// NewWalletStore opens a connection pool and runs schema migrations.
 func NewWalletStore(databaseURL string) (*WalletStore, error) {
 	db, err := sql.Open("postgres", databaseURL)
 	if err != nil {
@@ -46,7 +46,7 @@ func NewWalletStore(databaseURL string) (*WalletStore, error) {
 	db.SetMaxIdleConns(5)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		return nil, fmt.Errorf("ping db: %w", err)
@@ -57,6 +57,11 @@ func NewWalletStore(databaseURL string) (*WalletStore, error) {
 		return nil, fmt.Errorf("migration: %w", err)
 	}
 	return ws, nil
+}
+
+// Ping verifies the database is reachable. Used by health checks.
+func (ws *WalletStore) Ping(ctx context.Context) error {
+	return ws.db.PingContext(ctx)
 }
 
 func (ws *WalletStore) migrate(ctx context.Context) error {
@@ -71,7 +76,7 @@ func (ws *WalletStore) migrate(ctx context.Context) error {
 
 		CREATE TABLE IF NOT EXISTS transactions (
 			id           BIGSERIAL PRIMARY KEY,
-			phone_number TEXT NOT NULL REFERENCES wallets(phone_number),
+			phone_number TEXT NOT NULL REFERENCES wallets(phone_number) ON DELETE CASCADE,
 			tx_hash      TEXT NOT NULL,
 			direction    TEXT NOT NULL CHECK (direction IN ('sent','received')),
 			amount       NUMERIC(20,7) NOT NULL,
@@ -79,14 +84,17 @@ func (ws *WalletStore) migrate(ctx context.Context) error {
 			created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
 
-		CREATE INDEX IF NOT EXISTS idx_txns_phone ON transactions(phone_number);
+		CREATE INDEX IF NOT EXISTS idx_wallets_public_key ON wallets(public_key);
+		CREATE INDEX IF NOT EXISTS idx_txns_phone        ON transactions(phone_number);
+		CREATE INDEX IF NOT EXISTS idx_txns_created_at   ON transactions(created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_txns_tx_hash      ON transactions(tx_hash);
 	`)
 	return err
 }
 
 // ── Wallet Operations ──────────────────────────────────────────────────────
 
-// Create inserts a new wallet record.
+// Create inserts a new wallet. Returns nil if the phone number already exists.
 func (ws *WalletStore) Create(ctx context.Context, phoneNumber, publicKey, encryptedSeed, pinHash string) error {
 	_, err := ws.db.ExecContext(ctx,
 		`INSERT INTO wallets (phone_number, public_key, encrypted_seed, pin_hash)
@@ -96,7 +104,7 @@ func (ws *WalletStore) Create(ctx context.Context, phoneNumber, publicKey, encry
 	return err
 }
 
-// GetByPhone retrieves a wallet by phone number. Returns nil, nil if not found.
+// GetByPhone retrieves a wallet by phone number. Returns (nil, nil) if not found.
 func (ws *WalletStore) GetByPhone(ctx context.Context, phoneNumber string) (*Wallet, error) {
 	w := &Wallet{}
 	err := ws.db.QueryRowContext(ctx,
@@ -113,16 +121,7 @@ func (ws *WalletStore) GetByPhone(ctx context.Context, phoneNumber string) (*Wal
 	return w, nil
 }
 
-// UpdatePIN updates the PIN hash for a wallet.
-func (ws *WalletStore) UpdatePIN(ctx context.Context, phoneNumber, pinHash string) error {
-	_, err := ws.db.ExecContext(ctx,
-		`UPDATE wallets SET pin_hash = $1 WHERE phone_number = $2`,
-		pinHash, phoneNumber,
-	)
-	return err
-}
-
-// GetByPublicKey retrieves a wallet by Stellar public key. Returns nil, nil if not found.
+// GetByPublicKey retrieves a wallet by Stellar public key. Returns (nil, nil) if not found.
 func (ws *WalletStore) GetByPublicKey(ctx context.Context, publicKey string) (*Wallet, error) {
 	w := &Wallet{}
 	err := ws.db.QueryRowContext(ctx,
@@ -139,11 +138,11 @@ func (ws *WalletStore) GetByPublicKey(ctx context.Context, publicKey string) (*W
 	return w, nil
 }
 
-// GetAll retrieves all registered wallets. Useful for initializing watchers on startup.
+// GetAll retrieves all registered wallets. Used to initialise watchers on startup.
 func (ws *WalletStore) GetAll(ctx context.Context) ([]*Wallet, error) {
 	rows, err := ws.db.QueryContext(ctx,
 		`SELECT phone_number, public_key, encrypted_seed, pin_hash, created_at
-		 FROM wallets`)
+		 FROM wallets ORDER BY created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +157,15 @@ func (ws *WalletStore) GetAll(ctx context.Context) ([]*Wallet, error) {
 		wallets = append(wallets, w)
 	}
 	return wallets, rows.Err()
+}
+
+// UpdatePIN updates the PIN hash for a wallet.
+func (ws *WalletStore) UpdatePIN(ctx context.Context, phoneNumber, pinHash string) error {
+	_, err := ws.db.ExecContext(ctx,
+		`UPDATE wallets SET pin_hash = $1 WHERE phone_number = $2`,
+		pinHash, phoneNumber,
+	)
+	return err
 }
 
 // ── Transaction Operations ─────────────────────────────────────────────────
@@ -198,7 +206,7 @@ func (ws *WalletStore) GetRecentTransactions(ctx context.Context, phoneNumber st
 	return txns, rows.Err()
 }
 
-// Close closes the underlying database pool.
+// Close releases the database connection pool.
 func (ws *WalletStore) Close() error {
 	return ws.db.Close()
 }

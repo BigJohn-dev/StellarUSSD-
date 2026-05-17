@@ -1,7 +1,9 @@
 package middleware
 
 import (
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,14 +18,13 @@ type bucket struct {
 type RateLimiter struct {
 	mu       sync.Mutex
 	buckets  map[string]*bucket
-	max      int           // max requests per window
-	window   time.Duration // window duration
+	max      int
+	window   time.Duration
 	stopOnce sync.Once
 	stop     chan struct{}
 }
 
 // NewRateLimiter creates a limiter: max requests per window duration.
-// A background goroutine prunes stale buckets every minute.
 func NewRateLimiter(max int, window time.Duration) *RateLimiter {
 	rl := &RateLimiter{
 		buckets: make(map[string]*bucket),
@@ -80,11 +81,34 @@ func (rl *RateLimiter) Stop() {
 // Limit returns an HTTP middleware that enforces the rate limit.
 func (rl *RateLimiter) Limit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := r.RemoteAddr
-		if !rl.allow(ip) {
-			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+		if !rl.allow(realIP(r)) {
+			http.Error(w, `{"error":"too many requests"}`, http.StatusTooManyRequests)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// realIP extracts the client IP, respecting X-Forwarded-For and X-Real-IP
+// headers set by trusted reverse proxies (nginx, AWS ALB, etc.).
+func realIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		// X-Forwarded-For may be a comma-separated list; the leftmost is the client.
+		if idx := strings.Index(xff, ","); idx != -1 {
+			xff = strings.TrimSpace(xff[:idx])
+		}
+		if ip := net.ParseIP(strings.TrimSpace(xff)); ip != nil {
+			return ip.String()
+		}
+	}
+	if xri := r.Header.Get("X-Real-IP"); xri != "" {
+		if ip := net.ParseIP(strings.TrimSpace(xri)); ip != nil {
+			return ip.String()
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }

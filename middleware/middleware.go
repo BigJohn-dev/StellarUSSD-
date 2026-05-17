@@ -1,7 +1,7 @@
 package middleware
 
 import (
-	"log"
+	"log/slog"
 	"net/http"
 	"runtime/debug"
 	"time"
@@ -18,13 +18,20 @@ func (rw *responseWriter) WriteHeader(code int) {
 	rw.ResponseWriter.WriteHeader(code)
 }
 
-// Logger logs method, path, status, and latency for each request.
+// Logger logs method, path, status, latency, and request ID for each request using slog.
 func Logger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rw := &responseWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rw, r)
-		log.Printf("[HTTP] %s %s %d %s", r.Method, r.URL.Path, rw.status, time.Since(start))
+		slog.Info("http",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rw.status,
+			"latency_ms", time.Since(start).Milliseconds(),
+			"request_id", GetRequestID(r.Context()),
+			"ip", realIP(r),
+		)
 	})
 }
 
@@ -33,7 +40,11 @@ func Recovery(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				log.Printf("[PANIC] %v\n%s", rec, debug.Stack())
+				slog.Error("panic recovered",
+					"error", rec,
+					"stack", string(debug.Stack()),
+					"request_id", GetRequestID(r.Context()),
+				)
 				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			}
 		}()
@@ -41,7 +52,7 @@ func Recovery(next http.Handler) http.Handler {
 	})
 }
 
-// Chain applies middlewares right-to-left (outermost first in the slice).
+// Chain applies middlewares so the first entry in the slice is outermost (executes first).
 func Chain(h http.Handler, middlewares ...func(http.Handler) http.Handler) http.Handler {
 	for i := len(middlewares) - 1; i >= 0; i-- {
 		h = middlewares[i](h)
